@@ -1,6 +1,7 @@
 package sidecar
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -60,6 +61,36 @@ func TestStatusAPIContract(t *testing.T) {
 	}
 }
 
+func TestControlAPIRequiresToken(t *testing.T) {
+	service := New(Config{TargetAddr: defaultTarget, SocksAddr: defaultSocks, P2POnionPort: 6002})
+	defer service.tunnels.close()
+	service.controlToken = "secret"
+	unauthorized := httptest.NewRecorder()
+	service.handler().ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status = %d", unauthorized.Code)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/status", nil)
+	request.Header.Set("Authorization", "Bearer secret")
+	authorized := httptest.NewRecorder()
+	service.handler().ServeHTTP(authorized, request)
+	if authorized.Code != http.StatusOK {
+		t.Fatalf("authorized status = %d", authorized.Code)
+	}
+	path := filepath.Join(t.TempDir(), "control-token")
+	first, err := loadOrCreateControlToken(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := loadOrCreateControlToken(path)
+	if err != nil || first != second {
+		t.Fatalf("token was not stable: %v", err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("token permissions: %v, %v", info, err)
+	}
+}
+
 func TestServicePublishesOnionStatusAndStops(t *testing.T) {
 	statusAddr := freeAddr(t)
 	cfg := Config{
@@ -89,7 +120,10 @@ func TestServicePublishesOnionStatusAndStops(t *testing.T) {
 	var status Status
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		response, err := http.Get("http://" + statusAddr + "/health")
+		token, _ := os.ReadFile(filepath.Join(cfg.ConfigDir, "control-token"))
+		request, _ := http.NewRequest(http.MethodGet, "http://"+statusAddr+"/health", nil)
+		request.Header.Set("Authorization", "Bearer "+string(bytes.TrimSpace(token)))
+		response, err := http.DefaultClient.Do(request)
 		if err == nil {
 			_ = json.NewDecoder(response.Body).Decode(&status)
 			response.Body.Close()

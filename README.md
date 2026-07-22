@@ -29,6 +29,9 @@ The defaults are deliberately loopback-only:
 | Onion virtual port | `80` |
 | BitNames onion virtual port | `6002` |
 
+The control API requires `Authorization: Bearer <token>` on every request. The
+sidecar creates the 256-bit token at `bitnames-tor/control-token` in the OS
+config directory with owner-only permissions; BitWindow reads it directly.
 Once Tor has created the service, `/status` returns its `.onion` hostname.
 BitWindow can offer this endpoint for publication in a BitName's committed
 profile. `/health` returns HTTP 200 only when the hostname is ready.
@@ -48,6 +51,7 @@ local UDP endpoint:
 
 ```text
 POST http://127.0.0.1:37998/p2p/connect
+Authorization: Bearer <control-token>
 Content-Type: application/json
 
 {"onion":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:6002"}
@@ -100,7 +104,7 @@ wrapper. The signature must verify before an archive is produced.
 
 ## Trust boundary
 
-The sidecar exposes no remote control API. Its loopback HTTP API has read-only
+The sidecar exposes no remote control API. Its authenticated loopback HTTP API has read-only
 status routes and one narrowly scoped tunnel-connect operation that requires a
 JSON content type and a strict v3 onion target. Tor owns the private onion keys.
 BitWindow remains responsible for signed and encrypted BitMessage payloads; Tor

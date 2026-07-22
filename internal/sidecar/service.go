@@ -2,6 +2,9 @@ package sidecar
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +44,7 @@ type Service struct {
 	command      func(string, ...string) *exec.Cmd
 	stdout       io.Writer
 	stderr       io.Writer
+	controlToken string
 }
 
 func New(cfg Config) *Service {
@@ -65,6 +69,14 @@ func (s *Service) Run(ctx context.Context) error {
 	if err := s.cfg.Validate(); err != nil {
 		return err
 	}
+	if err := privateDir(s.cfg.ConfigDir); err != nil {
+		return fmt.Errorf("create config directory: %w", err)
+	}
+	token, err := loadOrCreateControlToken(filepath.Join(s.cfg.ConfigDir, "control-token"))
+	if err != nil {
+		return fmt.Errorf("initialize control authentication: %w", err)
+	}
+	s.controlToken = token
 	torDataDir := filepath.Join(s.cfg.ConfigDir, "tor-data")
 	onionDir := filepath.Join(s.cfg.ConfigDir, "onion")
 	if err := privateDir(torDataDir); err != nil {
@@ -170,6 +182,43 @@ func privateDir(path string) error {
 	return os.Chmod(path, 0o700)
 }
 
+func loadOrCreateControlToken(path string) (string, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		token := strings.TrimSpace(string(raw))
+		if decoded, decodeErr := hex.DecodeString(token); decodeErr == nil && len(decoded) == 32 {
+			if chmodErr := os.Chmod(path, 0o600); chmodErr != nil {
+				return "", chmodErr
+			}
+			return token, nil
+		}
+		return "", errors.New("control token file is invalid")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(raw)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return loadOrCreateControlToken(path)
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, err = file.WriteString(token + "\n"); err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
 func stopProcess(cmd *exec.Cmd, waitDone <-chan error) error {
 	if cmd.Process == nil {
 		return nil
@@ -270,7 +319,14 @@ func (s *Service) handler() http.Handler {
 		write(w, http.StatusOK)
 	})
 	mux.HandleFunc("POST /p2p/connect", s.handleP2PConnect)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		provided := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if s.controlToken != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(s.controlToken)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Service) snapshot() Status {
