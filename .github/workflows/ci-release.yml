@@ -81,14 +81,15 @@ jobs:
         run: |
           set -euo pipefail
           name="bitnames-tor-latest-${{ matrix.artifact }}"
-          mkdir -p "dist/${name}"
-          cp -R staging/. "dist/${name}/"
+          bundle="bitnames-tor"
+          mkdir -p "dist/${bundle}"
+          cp -R staging/. "dist/${bundle}/"
           CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
             go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME:-dev}" \
-            -o "dist/${name}/${{ matrix.executable }}" ./cmd/bitnames-tor
-          cp README.md LICENSE "dist/${name}/"
+            -o "dist/${bundle}/${{ matrix.executable }}" ./cmd/bitnames-tor
+          cp README.md LICENSE "dist/${bundle}/"
           cd dist
-          zip -qr "${name}.zip" "${name}"
+          zip -qr "${name}.zip" "${bundle}"
       - uses: actions/upload-artifact@v4
         with:
           name: bitnames-tor-latest-${{ matrix.artifact }}.zip
@@ -110,4 +111,7 @@ jobs:
       - name: Publish verified bundles
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" release-artifacts/*.zip --generate-notes
+        run: |
+          cd release-artifacts
+          sha256sum *.zip > SHA256SUMS
+          gh release create "${GITHUB_REF_NAME}" *.zip SHA256SUMS --generate-notes
