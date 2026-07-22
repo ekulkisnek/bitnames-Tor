@@ -1,0 +1,113 @@
+name: test and package
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TOR_VERSION: 15.0.18
+  TOR_FINGERPRINT: EF6E286DDA85EA2A4BA7DE684E2C6E8793298290
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -race ./...
+      - run: go vet ./...
+
+  package:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: x86_64-unknown-linux-gnu
+            tor_platform: linux-x86_64
+            goos: linux
+            goarch: amd64
+            executable: bitnames-tor
+          - artifact: aarch64-apple-darwin
+            tor_platform: macos-aarch64
+            goos: darwin
+            goarch: arm64
+            executable: bitnames-tor
+          - artifact: x86_64-apple-darwin
+            tor_platform: macos-x86_64
+            goos: darwin
+            goarch: amd64
+            executable: bitnames-tor
+          - artifact: x86_64-pc-windows-gnu
+            tor_platform: windows-x86_64
+            goos: windows
+            goarch: amd64
+            executable: bitnames-tor.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Download and verify Tor Expert Bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="tor-expert-bundle-${{ matrix.tor_platform }}-${TOR_VERSION}.tar.gz"
+          base="https://archive.torproject.org/tor-package-archive/torbrowser/${TOR_VERSION}"
+          curl --fail --location --proto '=https' --tlsv1.2 --remote-name "${base}/${archive}"
+          curl --fail --location --proto '=https' --tlsv1.2 --remote-name "${base}/${archive}.asc"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            "https://keys.openpgp.org/vks/v1/by-fingerprint/${TOR_FINGERPRINT}" > tor-signing-key.asc
+          gpg --batch --import tor-signing-key.asc
+          gpg --batch --with-colons --fingerprint "${TOR_FINGERPRINT}" |
+            grep -F "fpr:::::::::${TOR_FINGERPRINT}:"
+          gpg --batch --status-fd 1 --verify "${archive}.asc" "${archive}" | tee signature-status.txt
+          grep -F "VALIDSIG" signature-status.txt | grep -F "${TOR_FINGERPRINT}"
+          mkdir -p staging
+          tar -xzf "${archive}" -C staging
+      - name: Build wrapper and archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="bitnames-tor-latest-${{ matrix.artifact }}"
+          mkdir -p "dist/${name}"
+          cp -R staging/. "dist/${name}/"
+          CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
+            go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME:-dev}" \
+            -o "dist/${name}/${{ matrix.executable }}" ./cmd/bitnames-tor
+          cp README.md LICENSE "dist/${name}/"
+          cd dist
+          zip -qr "${name}.zip" "${name}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bitnames-tor-latest-${{ matrix.artifact }}.zip
+          path: dist/bitnames-tor-latest-${{ matrix.artifact }}.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bitnames-tor-latest-*.zip
+          path: release-artifacts
+          merge-multiple: true
+      - name: Publish verified bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" release-artifacts/*.zip --generate-notes
