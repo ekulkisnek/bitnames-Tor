@@ -23,6 +23,16 @@ func TestValidateLoopback(t *testing.T) {
 	}
 }
 
+func TestP2PDefaults(t *testing.T) {
+	cfg, err := DefaultConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.P2PListenAddr != "127.0.0.1:37997" || cfg.P2PTargetAddr != "127.0.0.1:4002" || cfg.P2POnionPort != 6002 {
+		t.Fatalf("unexpected p2p defaults: %+v", cfg)
+	}
+}
+
 func TestFindTor(t *testing.T) {
 	dir := t.TempDir()
 	tor := filepath.Join(dir, "tor")
@@ -66,13 +76,17 @@ func TestFindTorAdjacentThenPath(t *testing.T) {
 }
 
 func TestTorArgs(t *testing.T) {
-	cfg := Config{ConfigDir: "/data", SocksAddr: "127.0.0.1:19050", TargetAddr: "127.0.0.1:37999", OnionPort: 80}
+	cfg := Config{
+		ConfigDir: "/data", SocksAddr: defaultSocks, TargetAddr: defaultTarget,
+		P2PListenAddr: defaultP2P, OnionPort: 80, P2POnionPort: 6002,
+	}
 	want := []string{
 		"--DataDirectory", filepath.Join("/data", "tor-data"),
 		"--SocksPort", "127.0.0.1:19050",
 		"--HiddenServiceDir", filepath.Join("/data", "onion"),
 		"--HiddenServiceVersion", "3",
 		"--HiddenServicePort", "80 127.0.0.1:37999",
+		"--HiddenServicePort", "6002 127.0.0.1:37997",
 		"--Log", "notice stdout",
 	}
 	if got := torArgs(cfg); !reflect.DeepEqual(got, want) {

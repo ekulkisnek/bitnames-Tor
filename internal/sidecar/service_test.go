@@ -18,7 +18,8 @@ import (
 )
 
 func TestStatusAPIContract(t *testing.T) {
-	service := New(Config{TargetAddr: defaultTarget, SocksAddr: defaultSocks})
+	service := New(Config{TargetAddr: defaultTarget, SocksAddr: defaultSocks, P2POnionPort: 6002})
+	defer service.tunnels.close()
 	response := httptest.NewRecorder()
 	service.handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/status", nil))
 	if response.Code != http.StatusOK {
@@ -28,12 +29,12 @@ func TestStatusAPIContract(t *testing.T) {
 	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"state", "ready", "onion", "socks_address", "target_address", "error"} {
+	for _, key := range []string{"state", "ready", "onion", "p2p_ready", "p2p_onion", "socks_address", "target_address", "error"} {
 		if _, ok := body[key]; !ok {
 			t.Errorf("GET /status is missing %q", key)
 		}
 	}
-	if len(body) != 6 {
+	if len(body) != 8 {
 		t.Errorf("GET /status returned unstable extra fields: %#v", body)
 	}
 
@@ -49,6 +50,9 @@ func TestStatusAPIContract(t *testing.T) {
 		t.Fatalf("GET /health before Tor bootstrap returned %d", health.Code)
 	}
 	service.markBootstrapped()
+	if status := service.snapshot(); status.P2PReady || status.P2POnion != fakeOnion+":6002" {
+		t.Fatalf("unexpected p2p status before listener starts: %+v", status)
+	}
 	health = httptest.NewRecorder()
 	service.handler().ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/health", nil))
 	if health.Code != http.StatusOK {
@@ -59,12 +63,15 @@ func TestStatusAPIContract(t *testing.T) {
 func TestServicePublishesOnionStatusAndStops(t *testing.T) {
 	statusAddr := freeAddr(t)
 	cfg := Config{
-		TorPath:    os.Args[0],
-		TargetAddr: "127.0.0.1:37999",
-		StatusAddr: statusAddr,
-		SocksAddr:  freeAddr(t),
-		ConfigDir:  t.TempDir(),
-		OnionPort:  80,
+		TorPath:       os.Args[0],
+		TargetAddr:    "127.0.0.1:37999",
+		StatusAddr:    statusAddr,
+		SocksAddr:     freeAddr(t),
+		P2PListenAddr: freeAddr(t),
+		P2PTargetAddr: defaultQUIC,
+		ConfigDir:     t.TempDir(),
+		OnionPort:     80,
+		P2POnionPort:  6002,
 	}
 	service := New(cfg)
 	service.stdout, service.stderr = io.Discard, io.Discard
@@ -97,6 +104,9 @@ func TestServicePublishesOnionStatusAndStops(t *testing.T) {
 	}
 	if status.State != "ready" || status.TargetAddress != cfg.TargetAddr || status.SocksAddress != cfg.SocksAddr {
 		t.Fatalf("unexpected status: %+v", status)
+	}
+	if !status.P2PReady || status.P2POnion != fakeOnion+":6002" {
+		t.Fatalf("unexpected p2p status: %+v", status)
 	}
 
 	cancel()

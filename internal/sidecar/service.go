@@ -23,6 +23,8 @@ type Status struct {
 	State         string `json:"state"`
 	Ready         bool   `json:"ready"`
 	Onion         string `json:"onion"`
+	P2PReady      bool   `json:"p2p_ready"`
+	P2POnion      string `json:"p2p_onion"`
 	SocksAddress  string `json:"socks_address"`
 	TargetAddress string `json:"target_address"`
 	Error         string `json:"error"`
@@ -33,26 +35,33 @@ type Service struct {
 	mu           sync.RWMutex
 	status       Status
 	bootstrapped bool
+	p2pListening bool
+	tunnelIdle   time.Duration
+	tunnels      *tunnelManager
 	command      func(string, ...string) *exec.Cmd
 	stdout       io.Writer
 	stderr       io.Writer
 }
 
 func New(cfg Config) *Service {
-	return &Service{
+	service := &Service{
 		cfg: cfg,
 		status: Status{
 			State:         "stopped",
 			SocksAddress:  cfg.SocksAddr,
 			TargetAddress: cfg.TargetAddr,
 		},
-		command: exec.Command,
-		stdout:  os.Stdout,
-		stderr:  os.Stderr,
+		command:    exec.Command,
+		stdout:     os.Stdout,
+		stderr:     os.Stderr,
+		tunnelIdle: 10 * time.Minute,
 	}
+	service.tunnels = newTunnelManager(cfg.SocksAddr, cfg.P2POnionPort, service.tunnelIdle)
+	return service
 }
 
 func (s *Service) Run(ctx context.Context) error {
+	defer s.tunnels.close()
 	if err := s.cfg.Validate(); err != nil {
 		return err
 	}
@@ -68,30 +77,44 @@ func (s *Service) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen for status API: %w", err)
 	}
+	p2pListener, err := net.Listen("tcp", s.cfg.P2PListenAddr)
+	if err != nil {
+		listener.Close()
+		return fmt.Errorf("listen for p2p tunnel: %w", err)
+	}
+	s.mu.Lock()
+	s.p2pListening = true
+	s.mu.Unlock()
 
 	executable, err := os.Executable()
 	if err != nil {
 		listener.Close()
+		p2pListener.Close()
 		return fmt.Errorf("find bitnames-tor executable: %w", err)
 	}
 	tor, err := findTor(s.cfg.TorPath, executable, exec.LookPath)
 	if err != nil {
 		listener.Close()
+		p2pListener.Close()
 		return err
 	}
 	cmd := s.command(tor, torArgs(s.cfg)...)
 	cmd.Stdout = &bootstrapLog{destination: s.stdout, ready: s.markBootstrapped}
 	cmd.Stderr = s.stderr
 	s.mu.Lock()
-	s.status.State, s.status.Ready, s.status.Error = "bootstrapping", false, ""
+	s.status.State, s.status.Ready, s.status.P2PReady, s.status.Error = "bootstrapping", false, false, ""
 	s.bootstrapped = false
 	s.mu.Unlock()
 	if err := cmd.Start(); err != nil {
 		listener.Close()
+		p2pListener.Close()
 		return fmt.Errorf("start Tor: %w", err)
 	}
 
 	server := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 3 * time.Second}
+	tunnelCtx, stopTunnels := context.WithCancel(context.Background())
+	p2pDone := make(chan error, 1)
+	go func() { p2pDone <- s.serveP2P(tunnelCtx, p2pListener) }()
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(listener) }()
 	waitDone := make(chan error, 1)
@@ -114,20 +137,28 @@ func (s *Service) Run(ctx context.Context) error {
 			runErr = fmt.Errorf("status API stopped: %w", err)
 		}
 		_ = stopProcess(cmd, waitDone)
+	case err := <-p2pDone:
+		runErr = errors.New("p2p tunnel stopped unexpectedly")
+		if err != nil {
+			runErr = fmt.Errorf("p2p tunnel stopped: %w", err)
+		}
+		_ = stopProcess(cmd, waitDone)
 	}
 	stopPoll()
+	stopTunnels()
+	_ = p2pListener.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = server.Shutdown(shutdownCtx)
 	s.setStatus(func(st *Status) {
-		st.State, st.Ready = "stopped", false
+		st.State, st.Ready, st.P2PReady = "stopped", false, false
 		if runErr != nil {
 			st.State = "error"
 			st.Error = runErr.Error()
 		}
 	})
 	s.mu.Lock()
-	s.bootstrapped = false
+	s.bootstrapped, s.p2pListening = false, false
 	s.mu.Unlock()
 	return runErr
 }
@@ -183,6 +214,7 @@ func (s *Service) markBootstrapped() {
 	s.bootstrapped = true
 	if s.status.Onion != "" {
 		s.status.State, s.status.Ready, s.status.Error = "ready", true, ""
+		s.status.P2PReady = s.p2pListening
 	}
 }
 
@@ -190,8 +222,10 @@ func (s *Service) markHostname(hostname string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.status.Onion = hostname
+	s.status.P2POnion = fmt.Sprintf("%s:%d", hostname, s.cfg.P2POnionPort)
 	if s.bootstrapped {
 		s.status.State, s.status.Ready, s.status.Error = "ready", true, ""
+		s.status.P2PReady = s.p2pListening
 	}
 }
 
@@ -235,6 +269,7 @@ func (s *Service) handler() http.Handler {
 		}
 		write(w, http.StatusOK)
 	})
+	mux.HandleFunc("POST /p2p/connect", s.handleP2PConnect)
 	return mux
 }
 
