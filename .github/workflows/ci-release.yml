@@ -111,6 +111,7 @@ jobs:
       - name: Publish verified bundles
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           cd release-artifacts
           sha256sum *.zip > SHA256SUMS
